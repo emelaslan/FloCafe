@@ -1,0 +1,130 @@
+name: Lulu Windows EXE Release
+
+on:
+  workflow_call:
+    inputs:
+      force_rebuild:
+        type: boolean
+        required: false
+        default: false
+  workflow_dispatch:
+    inputs:
+      force_rebuild:
+        description: 'Rebuild and overwrite existing release for current version'
+        type: boolean
+        required: false
+        default: true
+  push:
+    branches:
+      - main
+    paths:
+      - 'package.json'
+      - 'main/**'
+      - 'frontend/**'
+      - 'shared/**'
+      - 'assets/**'
+      - 'build/**'
+
+concurrency:
+  group: lulu-win-release-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    timeout-minutes: 40
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'npm'
+
+      - name: Check version and existing release
+        id: meta
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          FORCE_REBUILD: ${{ inputs.force_rebuild || (github.event_name == 'workflow_dispatch') }}
+        run: |
+          set -euo pipefail
+          VERSION="$(node -p "require('./package.json').version")"
+          TAG="v${VERSION}"
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+
+          if [[ "${FORCE_REBUILD}" != "true" ]] && gh release view "${TAG}" >/dev/null 2>&1; then
+            echo "Release ${TAG} already exists; skipping rebuild."
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "skip=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Install dependencies
+        if: steps.meta.outputs.skip != 'true'
+        shell: bash
+        run: npm ci
+
+      - name: Build frontend and backend
+        if: steps.meta.outputs.skip != 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          npm run build:frontend
+          npm run build
+
+      - name: Package Windows NSIS installer (.exe) pointing auto-updater to emelaslan/FloCafe
+        if: steps.meta.outputs.skip != 'true'
+        shell: bash
+        env:
+          CSC_IDENTITY_AUTO_DISCOVERY: 'false'
+        run: |
+          set -euo pipefail
+          npx electron-builder --win nsis --x64 --publish never \
+            --config.npmRebuild=false \
+            -c.publish.provider=github \
+            -c.publish.owner=emelaslan \
+            -c.publish.repo=FloCafe \
+            -c.publish.releaseType=release \
+            -c.publish.channel=latest
+
+      - name: Verify release artifacts
+        if: steps.meta.outputs.skip != 'true'
+        shell: bash
+        env:
+          VERSION: ${{ steps.meta.outputs.version }}
+        run: |
+          set -euo pipefail
+          ls -la release
+          test -f "release/flocafe-${VERSION}-win-x64.exe"
+          test -f "release/flocafe-${VERSION}-win-x64.exe.blockmap"
+          test -f "release/latest.yml"
+
+      - name: Publish GitHub Release
+        if: steps.meta.outputs.skip != 'true'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ steps.meta.outputs.version }}
+          TAG: ${{ steps.meta.outputs.tag }}
+        run: |
+          set -euo pipefail
+          EXE="release/flocafe-${VERSION}-win-x64.exe"
+          BLOCKMAP="release/flocafe-${VERSION}-win-x64.exe.blockmap"
+          LATEST="release/latest.yml"
+          NOTES="تحديث FloCafe ${TAG} مبني تلقائياً لنظام ويندوز (x64) ومرتبط بالتحديث التلقائي من مستودع emelaslan/FloCafe.\n\nAuto-built FloCafe ${TAG} Windows installer (x64) configured to auto-update from emelaslan/FloCafe."
+
+          if gh release view "${TAG}" >/dev/null 2>&1; then
+            gh release upload "${TAG}" "${EXE}" "${BLOCKMAP}" "${LATEST}" --clobber
+          else
+            gh release create "${TAG}" "${EXE}" "${BLOCKMAP}" "${LATEST}" \
+              --title "FloCafe ${TAG} (Lulu Windows)" \
+              --notes "$(printf '%b' "${NOTES}")" \
+              --latest
+          fi

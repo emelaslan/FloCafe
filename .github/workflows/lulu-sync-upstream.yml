@@ -1,0 +1,90 @@
+name: Lulu Auto-Sync Upstream FloCafe
+
+on:
+  schedule:
+    # Daily at 05:00 UTC (08:00 Europe/Istanbul)
+    - cron: '0 5 * * *'
+  workflow_dispatch:
+    inputs:
+      force_rebuild:
+        description: 'Force Windows .exe rebuild even if already up to date'
+        type: boolean
+        required: false
+        default: false
+
+concurrency:
+  group: lulu-sync-upstream
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+  issues: write
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    outputs:
+      should_build: ${{ steps.check.outputs.should_build }}
+      upstream_version: ${{ steps.check.outputs.upstream_version }}
+    steps:
+      - name: Checkout fork with full history
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Fetch and merge upstream FreeOpenSourcePOS/FloCafe
+        id: check
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          FORCE_REBUILD: ${{ inputs.force_rebuild == true }}
+        run: |
+          set -euo pipefail
+          git config user.name "Lulu Auto-Sync Bot"
+          git config user.email "actions@users.noreply.github.com"
+
+          git remote add upstream https://github.com/FreeOpenSourcePOS/FloCafe.git 2>/dev/null || true
+          git fetch upstream main
+
+          AHEAD_COUNT="$(git rev-list --count HEAD..upstream/main)"
+          echo "Upstream commits ahead of fork: ${AHEAD_COUNT}"
+
+          if [[ "${AHEAD_COUNT}" -eq 0 ]]; then
+            CURRENT_VERSION="$(node -p "require('./package.json').version")"
+            echo "upstream_version=${CURRENT_VERSION}" >> "$GITHUB_OUTPUT"
+            if [[ "${FORCE_REBUILD}" == "true" ]]; then
+              echo "Force rebuild requested."
+              echo "should_build=true" >> "$GITHUB_OUTPUT"
+            elif ! gh release view "v${CURRENT_VERSION}" >/dev/null 2>&1; then
+              echo "Release v${CURRENT_VERSION} missing; triggering build."
+              echo "should_build=true" >> "$GITHUB_OUTPUT"
+            else
+              echo "Already up to date and released."
+              echo "should_build=false" >> "$GITHUB_OUTPUT"
+            fi
+            exit 0
+          fi
+
+          if git merge --no-edit upstream/main; then
+            MERGED_VERSION="$(node -p "require('./package.json').version")"
+            git push origin main
+            echo "upstream_version=${MERGED_VERSION}" >> "$GITHUB_OUTPUT"
+            echo "should_build=true" >> "$GITHUB_OUTPUT"
+          else
+            CONFLICT_FILES="$(git diff --name-only --diff-filter=U | tr '\n' ' ')"
+            git merge --abort || true
+            echo "should_build=false" >> "$GITHUB_OUTPUT"
+            echo "upstream_version=conflict" >> "$GITHUB_OUTPUT"
+            ISSUE_TITLE="Upstream sync conflict with FreeOpenSourcePOS/FloCafe"
+            ISSUE_BODY="Automatic daily merge from \`FreeOpenSourcePOS/FloCafe:main\` hit conflicts in: \`${CONFLICT_FILES}\`.\n\nNo changes were pushed to \`main\`. Resolve the merge locally (or ask your assistant: \"حدث FloCafe\")."
+            gh issue create --title "${ISSUE_TITLE}" --body "$(printf '%b' "${ISSUE_BODY}")" || true
+          fi
+
+  release:
+    needs: sync
+    if: ${{ needs.sync.outputs.should_build == 'true' }}
+    permissions:
+      contents: write
+    uses: ./.github/workflows/lulu-win-release.yml
+    with:
+      force_rebuild: ${{ inputs.force_rebuild == true }}
